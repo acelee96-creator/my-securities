@@ -185,7 +185,7 @@ PAGE = """<!DOCTYPE html>
 @media(prefers-color-scheme:dark){:root{--bg:#1a1a19;--ink:#fff;--mut:#c3c2b7;--line:#383835;--a:#3987e5;--b:#199e70;--hot:#fff;--hott:#0b0b0b}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,"Malgun Gothic","Apple SD Gothic Neo",sans-serif;word-break:keep-all}
 main{max-width:1080px;margin:auto;padding:20px 16px 64px}header{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--line);padding-bottom:12px;margin-bottom:28px}
-h1{font-size:26px;line-height:1.35;margin:0 0 8px}h2{font-size:19px;margin:0 0 10px}p{margin:0 0 12px}.mut,small{color:var(--mut)}small{display:block;font-size:13px;font-weight:400}.sample{border:2px solid var(--ink);padding:10px 14px;font-weight:600}
+h1{font-size:26px;line-height:1.35;margin:0 0 8px}h2{font-size:19px;margin:0 0 10px}p{margin:0 0 12px}a{color:inherit}.mut,small{color:var(--mut)}small{display:block;font-size:13px;font-weight:400}.sample{border:2px solid var(--ink);padding:10px 14px;font-weight:600}
 dl{display:grid;grid-template-columns:repeat(4,1fr);margin:24px 0 40px;gap:16px}dt{color:var(--mut);font-size:14px}dd{margin:0;font-size:24px;font-weight:600}
 .two{display:grid;grid-template-columns:3fr 2fr;gap:40px}section{margin-bottom:44px;min-width:0}
 table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}th,td{padding:8px 0;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}td+td,.r{text-align:right}thead th{font-size:14px;font-weight:500;color:var(--mut)}
@@ -199,7 +199,7 @@ svg{display:block;max-width:100%}.card svg{width:100%;height:auto;margin:10px 0}
 <dl><div><dt>모의 계좌</dt><dd>@@NOW@@</dd></div><div><dt>시작 후 수익률</dt><dd>@@RET@@</dd></div><div><dt>보유 종목</dt><dd>@@HELD@@</dd></div><div><dt>판 횟수</dt><dd>@@DEALS@@</dd></div></dl>
 <div class="two"><section><h2>운용팀: 모의 계좌 성적</h2>@@CHART@@</section><section><h2>보유 현황</h2>@@POS@@</section></div>
 <div class="two"><section><h2>리스크팀: 오늘의 경고</h2><ul class="w">@@WARN@@</ul></section><section><h2>기록실: 바뀐 신호</h2>@@HIST@@</section></div>
-<section><h2>리서치팀: 종목별 신호</h2><p class="mut">종가가 200일 평균보다 @@BAND@@% 넘게 오르면 매수, @@BAND@@% 넘게 내리면 매도. 점선이 200일 평균입니다.</p><ul class="cards">@@CARDS@@</ul></section>
+<section><h2>리서치팀: 종목별 신호</h2><p><a href="research.html">규칙 대회 결과 보기</a></p><p class="mut">종가가 200일 평균보다 @@BAND@@% 넘게 오르면 매수, @@BAND@@% 넘게 내리면 매도. 점선이 200일 평균입니다.</p><ul class="cards">@@CARDS@@</ul></section>
 <p class="mut">실제 주문은 나가지 않습니다. 거래마다 비용 @@COST@@%를 뺐고 배당·환율·세금은 넣지 않았습니다. 정해진 규칙의 계산 결과이며 투자 추천이 아닙니다.</p></main><script>
 const D=@@DATA@@,box=document.getElementById("c");if(box){const N="http://www.w3.org/2000/svg",f=v=>"$"+v.toLocaleString(),tip=document.createElement("div");tip.id="tip";
 const draw=()=>{const W=Math.max(300,box.clientWidth),H=260,L=64,R=10,T=12,B=26,all=D.s.flatMap(s=>s[1]),a=Math.min(...all),b=Math.max(...all),q=(b-a)*.08||100,lo=a-q,hi=b+q,n=D.d.length,x=i=>L+(W-L-R)*i/(n-1),y=v=>T+(H-T-B)*(1-(v-lo)/(hi-lo));
@@ -234,8 +234,15 @@ def main():
     paper = run_paper(data, after)
     sb.save_log(results)
     build(results, data, paper, sb.correlation(data), after)
+    print("3) 규칙 대회 (한 달에 한 번)")
+    try:
+        import research
+        research.monthly(data, DATA, SITE / "research.html")
+    except Exception as err:                      # 대회가 실패해도 매일 화면은 나와야 한다
+        print(f"   이번에는 건너뜀: {type(err).__name__}: {err}")
+        (SITE / "research.html").write_text("<!DOCTYPE html><meta charset='utf-8'><p>규칙 대회 결과가 아직 없습니다. <a href='index.html'>돌아가기</a></p>", encoding="utf-8")
     total = paper["mine"][-1] if paper["mine"] else PAPER
-    print(f"3) 완료: 모의 계좌 {money(total)}, 보유 {sum(p['held'] for p in paper['pos'])}종목, 화면 site/index.html")
+    print(f"4) 완료: 모의 계좌 {money(total)}, 보유 {sum(p['held'] for p in paper['pos'])}종목, 화면 site/index.html")
 
 
 if __name__ == "__main__":
