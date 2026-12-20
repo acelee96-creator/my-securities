@@ -55,9 +55,15 @@ def read_index(root, name):
     return d[["Close", "Volume"]].astype(float)
 
 
+def closed(day, now=None):
+    """오늘 장이 아직 안 끝났으면(저녁 6시 10분 전) 오늘의 미완성 시세를 쓰지 않는다."""
+    now = now or datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9)))
+    return day < now.date().isoformat() or (day == now.date().isoformat() and (now.hour, now.minute) >= (18, 10))
+
+
 def load(root):
     ks, kq = read_index(root, "year_ks11"), read_index(root, "year_kq11")
-    files = sorted((root / "listing" / "krx").glob("*.csv"))
+    files = [f for f in sorted((root / "listing" / "krx").glob("*.csv")) if closed(f.stem)]
     first, last = files[0].stem, files[-1].stem
     days = [x for x in ks.index if first <= x <= last]
     cols = {k: {} for k in ("Close", "Changes", "Open", "High", "Low", "Volume", "Amount")}
@@ -367,6 +373,137 @@ def scoreboard(X, days, info, ks, kq):
     return pd.DataFrame(rows)
 
 
+# ---------------------------------------------------------------- 국내 가상 계좌
+SEED = 100_000_000
+SLOTS = 5
+BUY_FEE, SELL_FEE = 0.0002, 0.0022           # 합치면 COST 와 같다(수수료 + 팔 때 거래세)
+BOOK = DATA / "kr_account.json"
+
+
+def new_account():
+    return {"cash": float(SEED), "pos": [], "orders": [], "trades": [], "curve": [], "last": None}
+
+
+def choose(rows, top):
+    """화면의 '전부 합치기'와 같은 순서로 고른다. rows 는 화면에 싣는 값 그대로."""
+    if top["score"] > 60:
+        return []
+    r = [x for x in rows if x["liq"] and x["amt"] >= 10 and not any(d[0] < 0 for d in x["ds"] or []) and (x["vcp"] or 0) >= 60
+         and (x["pr"] or 0) >= 0.55 and x["rr"] >= 1.5 and not x["lim"]]
+    r = sorted(r, key=lambda x: -x["vcp"])[:SLOTS]
+    tot = sum(x["vcp"] for x in r)
+    return [{"cd": x["cd"], "nm": x["nm"], "mk": x["mk"], "ind": x["tx"].split(" / ")[0] or "업종 모름", "w": min(0.2, 0.8 * x["vcp"] / tot), "st": x["st"], "tg": x["tg"]} for x in r]
+
+
+def worth(st):
+    return st["cash"] + sum(p["qty"] * p["px"] for p in st["pos"])
+
+
+def sell(st, p, price, day, why):
+    got = p["qty"] * price * (1 - SELL_FEE)
+    st["cash"] += got
+    st["trades"].append({"nm": p["nm"], "in": p["day"], "out": day, "buy": round(p["buy"]), "sell": round(price), "pnl": round(got - p["cost"]), "why": why})
+
+
+def settle(st, day, q):
+    """하루 장을 치른다. q(종목) → 그날의 시가·고가·저가·종가·거래량과 조정 비율(분할 등)."""
+    for p in st["pos"]:                                       # 액면분할·권리락이 있으면 수량과 기준 가격을 맞춘다
+        f = q(p["cd"])["f"]
+        if abs(f - 1) > 0.004:
+            p["qty"] /= f
+            for k in ("buy", "st", "tg", "px"):
+                p[k] *= f
+    equity = worth(st)
+    for o in st["orders"]:                                    # 어제 정한 주문을 오늘 시가에 산다
+        b = q(o["cd"])
+        f = b["f"]
+        stop, target = o["st"] * f, o["tg"] * f
+        if not b["v"] or not b["o"] or b["o"] <= stop or b["o"] >= target or b["o"] >= 1.29 * b["ref"]:
+            continue                                          # 거래정지, 손절가 아래나 목표가 위에서 시작, 상한가 출발이면 사지 않는다
+        money = min(o["w"] * equity, st["cash"] - 0.2 * equity)
+        qty = int(money / (b["o"] * (1 + BUY_FEE)))
+        if qty < 1:
+            continue
+        cost = qty * b["o"] * (1 + BUY_FEE)
+        st["cash"] -= cost
+        st["pos"].append({"cd": o["cd"], "nm": o["nm"], "mk": o["mk"], "ind": o["ind"], "qty": qty, "buy": b["o"], "cost": cost, "px": b["o"], "st": stop, "tg": target, "day": day, "n": 0})
+    st["orders"] = []
+    keep = []
+    for p in st["pos"]:
+        b = q(p["cd"])
+        p["n"] += 1
+        if not b["v"] or not b["o"]:                          # 거래정지면 팔 수 없다
+            keep.append(p)
+            continue
+        old = p["n"] > 1                                      # 산 날의 시가는 이미 지나간 값이다
+        locked = b["h"] == b["l"] and b["c"] <= 0.71 * b["ref"]
+        p["px"] = b["c"]
+        if locked:                                            # 하한가에 묶이면 팔리지 않는다
+            keep.append(p)
+        elif old and b["o"] <= p["st"]:
+            sell(st, p, b["o"], day, "손절")
+        elif old and b["o"] >= p["tg"]:
+            sell(st, p, b["o"], day, "목표")
+        elif b["l"] <= p["st"]:                               # 같은 날 둘 다 닿았으면 나쁜 쪽(손절)으로 본다
+            sell(st, p, p["st"], day, "손절")
+        elif b["h"] >= p["tg"]:
+            sell(st, p, p["tg"], day, "목표")
+        elif p["n"] >= HOLD:
+            sell(st, p, b["c"], day, "기간 만료")
+        else:
+            keep.append(p)
+    st["pos"] = keep
+
+
+def order(st, picks):
+    """빈자리만큼 새 주문을 정한다. 코스닥 40%, 한 업종 40% 한도를 넘는 종목은 건너뛴다."""
+    eq = worth(st)
+    held = {p["cd"] for p in st["pos"]}
+    kq = sum(p["qty"] * p["px"] for p in st["pos"] if p["mk"] == "Q") / eq
+    ind = {}
+    for p in st["pos"]:
+        ind[p["ind"]] = ind.get(p["ind"], 0) + p["qty"] * p["px"] / eq
+    out = []
+    for x in picks:
+        if x["cd"] in held or len(held) >= SLOTS:
+            continue
+        if (x["mk"] == "Q" and kq + x["w"] > 0.4) or ind.get(x["ind"], 0) + x["w"] > 0.4:
+            continue
+        out.append(x)
+        held.add(x["cd"])
+        kq += x["w"] if x["mk"] == "Q" else 0
+        ind[x["ind"]] = ind.get(x["ind"], 0) + x["w"]
+    st["orders"] = out
+
+
+def run_account(st, days, bad, P, A, ks, picks_on):
+    """마지막으로 기록한 날 다음부터 오늘까지 하루씩 이어서 장부를 쓴다. 지난 기록은 고치지 않는다."""
+    ok = [d for d in days if d not in bad]
+    cum = A["C"] / P["Close"].where(P["Close"] > 0)
+    if st["last"] is None:                                    # 첫날은 고르기만 하고 다음 장부터 산다
+        todo = ok[-1:]
+    else:
+        todo = [d for d in ok if d > st["last"]]
+    for day in todo:
+        if st["last"] is not None:
+            prev = st["last"]
+
+            def q(c):
+                def at(k):
+                    v = P[k].at[day, c] if c in P[k] else np.nan
+                    return float(v) if v == v else 0.0
+                a, b = (cum.at[x, c] if c in cum else np.nan for x in (prev, day))
+                cl = at("Close")
+                return {"o": at("Open"), "h": at("High"), "l": at("Low"), "c": cl, "v": at("Volume"), "ref": cl - at("Changes"), "f": float(a / b) if a == a and b == b else 1.0}
+            settle(st, day, q)
+        else:
+            st["base"] = float(ks.loc[:day, "Close"].iloc[-1])
+        st["last"] = day
+        st["curve"].append([day, round(worth(st)), round(SEED * float(ks.loc[:day, "Close"].iloc[-1]) / st["base"])])
+        order(st, picks_on(day))
+    return st
+
+
 def score_table(df):
     rows, base = [], df["시장 평균"]
     for n in ["시장 평균", *RECIPES]:
@@ -394,33 +531,30 @@ def describe(root, info):
     return pd.Series("", index=info.index)
 
 
-def make(root, upto=None, sample=""):
-    days, P, info, ks, kq, bad = load(root)
-    if upto:                                            # 지난 날짜로 돌려 볼 때 쓴다(그 뒤 자료는 버린다)
-        n = days.index(upto) + 1
-        days, P = days[:n], {k: v.iloc[:n] for k, v in P.items()}
-    info = info[info.Market.isin(["KOSPI", "KOSDAQ", "KOSDAQ GLOBAL"])]
-    X = {k: v.reindex(columns=info.index) for k, v in adjust(days, P).items()}
-    live = P["Close"].iloc[-1].reindex(info.index) > 0
-    info = info[live]
-    X = {k: v[info.index] for k, v in X.items()}
-    i, day = len(days) - 1, days[-1]
+FIELDS = ["cd", "nm", "mk", "tx", "cl", "amt", "liq", "vcp", "p", "pr", "hi", "lo", "st", "tg", "ev", "rr", "lim", "fl", "ds", "sp"]
+
+
+def one_screen(day, days, P, A, info, text, ks, kq, online, with_flow):
+    """day 까지의 자료만으로 화면에 실을 종목 값을 만든다."""
+    i = days.index(day)
+    days = days[: i + 1]
+    info = info[P["Close"].loc[day].reindex(info.index) > 0]
+    X = {k: v[info.index].iloc[: i + 1] for k, v in A.items()}
     s, br, tp = one_day(X, i, days, info, ks, kq, np.random.default_rng(7))
     keys, fl, ds = {"flow": False, "disc": False}, {}, {}
-    if not upto:
+    if online:
         if os.environ.get("DART_KEY"):
             try:
                 ds = disclosures(day, os.environ["DART_KEY"])
                 keys["disc"] = True
             except Exception as err:                    # 열쇠 값이 기록에 남지 않도록 종류만 적는다
                 print("   공시를 받지 못함:", type(err).__name__)
-        if os.environ.get("KIS_KEY") and os.environ.get("KIS_SECRET"):
+        if with_flow and os.environ.get("KIS_KEY") and os.environ.get("KIS_SECRET"):
             try:
                 fl = flows(list(s.index[s.liq]), day, os.environ["KIS_KEY"], os.environ["KIS_SECRET"])
                 keys["flow"] = bool(len(fl) > 0.8 * s.liq.sum())
             except Exception as err:
                 print("   수급을 받지 못함:", type(err).__name__)
-    text = describe(root, info)
     amt = (X["A"].iloc[-20:].mean() / 1e8).fillna(0)
     sp = X["C"].iloc[-120:].ffill().bfill().iloc[::-2].iloc[::-1]
     num = lambda v, d=1: None if pd.isna(v) else round(float(v), d)
@@ -434,10 +568,38 @@ def make(root, upto=None, sample=""):
                      [num(r[k]) or 0 for k in ("near", "trend", "calm", "dry")], num(r.prob, 3), p and p["hi"], p and p["lo"], p and p["stop"], p and p["target"],
                      p and p["even"], p["rr"] if p else 0, int(abs(X["C"][c].iloc[-1] / X["C"][c].iloc[-2] - 1) >= 0.295), fl.get(c), ds.get(c),
                      [int(v) for v in ((a - lo) / (hi - lo or 1) * 99).round()]])
+    return {"rows": rows, "br": br, "tp": tp, "keys": keys, "X": X, "info": info}
+
+
+def make(root, upto=None, sample=""):
+    days, P, info, ks, kq, bad = load(root)
+    if upto:                                            # 지난 날짜로 돌려 볼 때 쓴다(그 뒤 자료는 버린다)
+        n = days.index(upto) + 1
+        days, P = days[:n], {k: v.iloc[:n] for k, v in P.items()}
+    info = info[info.Market.isin(["KOSPI", "KOSDAQ", "KOSDAQ GLOBAL"])]
+    A = adjust(days, P)
+    text = describe(root, info)
+    day = [d for d in days if d not in bad][-1]
+    f = one_screen(day, days, P, A, info, text, ks, kq, upto is None, True)
+    rows, br, tp, keys, X, info_live = (f[k] for k in ("rows", "br", "tp", "keys", "X", "info"))
+    acct = None
+    if not upto:
+        try:
+            st = json.loads(BOOK.read_text(encoding="utf-8")) if BOOK.exists() else new_account()
+
+            def picks_on(d):
+                g = f if d == day else one_screen(d, days, P, A, info, text, ks, kq, True, False)
+                return choose([dict(zip(FIELDS, r)) for r in g["rows"]], g["tp"])
+            acct = run_account(st, days, bad, P, A, ks, picks_on)
+            DATA.mkdir(exist_ok=True)
+            BOOK.write_text(json.dumps(acct, ensure_ascii=False, indent=1, default=float), encoding="utf-8")
+            print(f"   국내 가상 계좌: {worth(acct):,.0f}원, 보유 {len(acct['pos'])}종목, 다음 장 주문 {len(acct['orders'])}건")
+        except Exception as err:                        # 계좌에 문제가 생겨도 화면은 나와야 한다. 장부 파일은 그대로 둔다
+            acct = None
+            print(f"   국내 가상 계좌 건너뜀: {type(err).__name__}: {str(err)[:200]}")
     print(f"   {day}: {len(rows)}종목, 시장 폭 {br['score']}, 천장 위험 {tp['score']}")
     return {"day": day, "sample": sample, "paths": PATHS, "keys": keys, "market": {"breadth": br, "top": tp, "ks": bottom(ks, day), "kq": bottom(kq, day)},
-            "fields": ["cd", "nm", "mk", "tx", "cl", "amt", "liq", "vcp", "p", "pr", "hi", "lo", "st", "tg", "ev", "rr", "lim", "fl", "ds", "sp"],
-            "rows": rows, "score": score_table(scoreboard(X, days, info, ks, kq))}
+            "fields": FIELDS, "rows": rows, "acct": acct and {**acct, "now": round(worth(acct)), "seed": SEED}, "score": score_table(scoreboard(X, days, info_live, ks, kq))}
 
 
 def write(d):
@@ -468,7 +630,7 @@ header{background:var(--night);color:#fff;padding:18px 20px}.hd{display:flex;fle
 .side{background:var(--card);padding:18px;max-height:820px;overflow:auto}.side h2{font-size:20px;margin:0 0 4px}.set{background:var(--paper);padding:12px;margin:12px 0;display:grid;gap:10px}.set label{display:flex;justify-content:space-between;gap:12px;align-items:center;font-size:14px}.set input,.set select{border:1px solid #aab4c4;background:#fff;padding:5px 8px;min-height:36px;max-width:170px}.set input[type=number]{width:86px;text-align:right}.acts{display:flex;gap:8px;margin-top:12px}.acts button{background:#fff;border:1px solid #aab4c4;padding:6px 12px}
 table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}td,th{padding:7px 4px;border-bottom:1px solid var(--line);text-align:right;vertical-align:top}td:first-child,th:first-child{text-align:left}th{font-weight:500;color:var(--mut)}td button{border:0;background:none;padding:0;text-align:left;font-weight:600;text-decoration:underline;text-decoration-color:#aab4c4;text-underline-offset:3px}.ck{padding:0;margin:8px 0;list-style:none}.ck li{padding:7px 0 7px 30px;position:relative;border-bottom:1px solid var(--line);font-size:14px}.ck li::before{position:absolute;left:4px;font-weight:700}.ck .y::before{content:"O";color:var(--down)}.ck .x::before{content:"X";color:var(--up)}.say{border-top:1px solid var(--line);padding:10px 0;font-size:14px}.say p{margin:2px 0}.say i{font-style:normal;font-weight:600}
 .ch{width:100%;height:auto;display:block;margin:8px 0}.ch path{fill:none;stroke:#2a78d6;stroke-width:2;stroke-linejoin:round}
-main{max-width:1120px;margin:auto;padding:36px 20px 56px}main h2{font-size:23px;margin:0 0 8px}main section+section{margin-top:40px}.s{overflow-x:auto;background:#fff;border:1px solid var(--line);margin:12px 0}.s table{min-width:560px;font-size:15px}.s td,.s th{padding:10px 14px}.lead{font-size:18px;font-weight:600}
+main{max-width:1120px;margin:auto;padding:36px 20px 56px}main h2{font-size:23px;margin:0 0 8px}main section+section{margin-top:40px}.s{overflow-x:auto;background:#fff;border:1px solid var(--line);margin:12px 0}.s table{min-width:560px;font-size:15px}.s td,.s th{padding:10px 14px}.cards{display:flex;flex-wrap:wrap;gap:10px 40px;margin:0 0 14px}.cards b{display:block;font-size:26px;line-height:1.3;font-variant-numeric:tabular-nums}.legend{display:flex;gap:18px;font-size:14px}.legend i{display:inline-block;width:18px;height:3px;vertical-align:middle;margin-right:6px}#acct h3{font-size:17px;margin:20px 0 0}.lead{font-size:18px;font-weight:600}
 @media(max-width:1080px){.work{grid-template-columns:minmax(0,1fr)}.lib{border:0;border-bottom:1px solid var(--edge)}.lib div{display:flex;flex-wrap:wrap}.lib small{display:none}.side{max-height:none}}
 @media(max-width:480px){.n{width:146px;padding:7px 9px}.n strong{font-size:19px}header{padding:16px 14px}.hd a{margin-left:0}.side,main{padding-left:14px;padding-right:14px}}
 </style></head><body>
@@ -476,7 +638,7 @@ main{max-width:1120px;margin:auto;padding:36px 20px 56px}main h2{font-size:23px;
 <div class="work"><aside class="lib"><h2>노드 꺼내기</h2><div id="lib"></div></aside>
 <div class="stage" id="stage"><svg id="wires" aria-hidden="true"></svg><div class="bar"><button id="clear">비우기</button><button class="run" id="run">실행</button></div></div>
 <aside class="side" id="side" aria-live="polite"></aside></div>
-<main><section><h2>이렇게 골랐다면 벌었을까</h2><p class="lead" id="verdict"></p><div class="s"><table id="score"></table></div><p><small id="scnote"></small></p></section>
+<main><section id="acct"></section><section><h2>이렇게 골랐다면 벌었을까</h2><p class="lead" id="verdict"></p><div class="s"><table id="score"></table></div><p><small id="scnote"></small></p></section>
 <section><h2>쓰는 법</h2><p>위쪽 추천 조합을 누르면 노드가 이어지고, 실행을 누르면 왼쪽부터 종목이 줄어듭니다. 노드를 누르면 설정과 남은 종목이 나옵니다. 노드는 끌어서 옮기고, 노란 동그라미를 다른 노드까지 끌면 선이 이어집니다. 선을 누르면 끊어집니다.</p><p>혼자 쓰는 연습용 화면입니다. 주문은 나가지 않으며, 정해진 규칙의 계산 결과일 뿐 투자 추천이 아닙니다.</p></section></main>
 <script>
 const D=/*DATA*/null;
@@ -542,6 +704,13 @@ $("#when").textContent=`국내 장 마감 ${D.day} 기준 · 주문 없음`+(D.s
 Object.keys(P).forEach(k=>$("#pre").append(H("button",{onclick:()=>preset(k)},k)));
 Object.entries(N).forEach(([k,v])=>$("#lib").append(H("button",{onclick:()=>add(k)},v.t)));
 $("#run").onclick=()=>run();$("#clear").onclick=()=>{busy++;G={n:[],e:[]};R={};sel=null;pre=null;draw();panel();save()};
+const Q=D.acct,AC=$("#acct");if(!Q)AC.remove();else{const g=Q.now/Q.seed-1,cv=Q.curve,kb=cv.at(-1)[2]/Q.seed-1,sg=v=>(v>0?"+":"")+(v*100).toFixed(2)+"%",cl=v=>v>0?"up":v<0?"down":"",card=(l,v,c="")=>H("div",{},H("small",{},l),H("b",{class:c},v)),tb=(h,r)=>H("div",{class:"s"},H("table",{},H("tr",{},...h.map(x=>H("th",{},x))),...r.map(x=>H("tr",{},...x.map(y=>y instanceof Node?y:H("td",{},y))))));
+AC.append(H("h2",{},"국내 가상 1억 계좌"),H("div",{class:"cards"},card("지금 평가액",won(Q.now)+"원"),card("내 계좌",sg(g),cl(g)),card("같은 기간 코스피",sg(kb),cl(kb)),card("현금",won(Math.round(Q.cash))+"원")));
+if(cv.length>1){const W=760,h=190,all=cv.flatMap(c=>[c[1],c[2]]),a=Math.min(...all),b=Math.max(...all),y=v=>(h-12-(h-24)*(v-a)/((b-a)||1)).toFixed(1),path=k=>cv.map((c,i)=>(i?"L":"M")+(i*W/(cv.length-1)).toFixed(1)+" "+y(c[k])).join(""),d=H("div");d.innerHTML=`<svg viewBox="0 0 ${W} ${h}" style="width:100%;height:auto;display:block" role="img" aria-label="내 계좌 ${sg(g)}, 코스피 ${sg(kb)}"><line x1="0" x2="${W}" y1="${y(Q.seed)}" y2="${y(Q.seed)}" stroke="#aab4c4" stroke-dasharray="4 4"/><path d="${path(2)}" fill="none" stroke="#8a94a6" stroke-width="2"/><path d="${path(1)}" fill="none" stroke="#2a78d6" stroke-width="2.5"/></svg><p class="legend"><span><i style="background:#2a78d6"></i>내 계좌</span><span><i style="background:#8a94a6"></i>코스피에 다 넣었다면</span><span>점선은 1억원</span></p>`;AC.append(d)}
+if(Q.orders.length)AC.append(H("h3",{},"다음 장에서 가상으로 살 종목"),tb(["종목","비중","손절가","목표가"],Q.orders.map(o=>[o.nm,pc(o.w),won(Math.round(o.st))+"원",won(Math.round(o.tg))+"원"])));else AC.append(H("p",{},"다음 장에서 새로 살 종목이 없습니다."));
+if(Q.pos.length)AC.append(H("h3",{},"지금 들고 있는 종목"),tb(["종목","산 날","산 가격","지금 가격","손익"],Q.pos.map(p=>{const r=p.qty*p.px/p.cost-1;return[p.nm,p.day.slice(5),won(Math.round(p.buy)),won(Math.round(p.px)),H("td",{class:cl(r)},sg(r))]})));
+if(Q.trades.length){const w=Q.trades.filter(t=>t.pnl>0).length;AC.append(H("h3",{},`끝난 거래 ${Q.trades.length}번 중 ${w}번 이익`),tb(["종목","산 날","판 날","이유","손익"],Q.trades.slice(-15).reverse().map(t=>[t.nm,t.in.slice(5),t.out.slice(5),t.why,H("td",{class:cl(t.pnl)},(t.pnl>0?"+":"")+won(t.pnl)+"원")])))}
+AC.append(H("p",{},H("small",{},"'전부 합치기' 기본 설정으로 고른 종목을 다음 날 시작 가격에 사고, 손절가나 목표가에 닿거나 5거래일째 마감이 되면 팝니다. 최대 5종목, 현금 20% 이상, 코스닥과 한 업종은 각각 40%까지입니다. '과거 성적' 항목은 빼고 연습합니다. 화면에서 설정을 바꿔도 이 계좌는 바뀌지 않습니다. 실제 주문이 아닙니다.")))}
 const B=D.score;$("#verdict").textContent=B.verdict;$("#score").append(H("tr",{},...["고르는 법","고른 날 수","5일 뒤 평균","돈을 번 날","시장 평균을 이긴 날"].map(x=>H("th",{},x))),...B.rows.map(r=>H("tr",{},H("td",{},r.n),H("td",{},r.k+"일"),H("td",{class:r.m>0?"up":"down"},(r.m*100).toFixed(2)+"%"),H("td",{},pc(r.w)),H("td",{},r.b==null?"기준":pc(r.b)))));$("#scnote").textContent=B.note;
 try{const z=JSON.parse(localStorage.getItem(KEY));if(z?.G?.n?.length&&z.G.n.every(n=>N[n.k])){G=z.G;uid=z.uid;pre=z.pre;sel=G.n[0].id;arrange();run(false)}else preset("전부 합치기")}catch{preset("전부 합치기")}
 let last=innerWidth;addEventListener("resize",()=>{if(innerWidth!==last){last=innerWidth;arrange();draw()}});

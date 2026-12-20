@@ -147,7 +147,7 @@ def build(results, data, accts, corr, after, res, market=None, sample="", node=N
     ]
     if node:
         t = node["market"]["top"]
-        floors.append(("B1", "노드 연구실", "국내 전 종목 거르기", f"{node['day']} 종가 {len(node['rows']):,}종목. 시장 위험 {t['score']:g}점, {t['name']}.", [(t["score"] <= 60, f"시장 천장 위험 {t['name']}"), (node["score"]["ok"], "과거 성적이 시장을 이김")]))
+        floors.append(("B1", "노드 연구실", "국내 종목 고르기와 가상 계좌", f"{node['day']} 종가 {len(node['rows']):,}종목. 시장 위험 {t['score']:g}점, {t['name']}." + (f" 국내 가상 계좌 {node['acct']['now']:,}원." if node.get("acct") else ""), [(t["score"] <= 60, f"시장 천장 위험 {t['name']}"), (node["score"]["ok"], "과거 성적이 시장을 이김")]))
     tower = ""
     for n, team, job, report, wins in floors:
         w = "".join(f"<i class='{'alarm' if on == 'alarm' else 'on' if on else ''}' title='{e(tip)}'></i>" for on, tip in wins)
