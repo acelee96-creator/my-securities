@@ -25,7 +25,9 @@ import pandas as pd
 
 import signal_board as sb
 
-VERSION = 1
+VERSION = 2
+GOAL = 5                    # 목표 배수(1억 → 5억)
+TEAM = ("그냥 보유", "200일 평균", "100일 평균", "변동성 조절")      # 대시보드에서 나란히 돌리는 가상 계좌
 CONTROL = {"CSCO": "시스코", "IBM": "IBM", "NOK": "노키아", "ERIC": "에릭슨", "XRX": "제록스", "UMC": "UMC", "STM": "ST마이크로", "WOLF": "울프스피드", "HPQ": "HP", "T": "AT&T"}
 SPLIT = "2013-01-01"       # 앞 기간 / 뒤 기간 경계
 MIN_BARS = 253             # 모든 규칙을 계산할 수 있을 때부터 참가
@@ -116,7 +118,7 @@ def rotate(closes, ready, n=126, part=3):
 
 RULES = [  # 이름, 설명, 함수, 기본값, 바꿔 볼 값 2가지
     ("그냥 보유", "모든 종목을 똑같이 나눠 계속 보유. 이겨야 하는 기준.", hold, {}, []),
-    ("200일 평균 (지금 규칙)", "200일 평균보다 3% 위면 사고 3% 아래면 판다.", band, {"n": 200}, [{"n": 150}, {"n": 250}]),
+    ("200일 평균", "200일 평균보다 3% 위면 사고 3% 아래면 판다.", band, {"n": 200}, [{"n": 150}, {"n": 250}]),
     ("100일 평균", "100일 평균보다 3% 위면 사고 3% 아래면 판다.", band, {"n": 100}, [{"n": 75}, {"n": 125}]),
     ("골든크로스", "50일 평균이 200일 평균보다 위에 있는 동안만 보유.", cross, {"a": 50}, [{"a": 20}, {"a": 100}]),
     ("1년 모멘텀", "매달 확인해 1년 전보다 올라 있으면 보유.", momentum, {"n": 252}, [{"n": 189}, {"n": 126}]),
@@ -132,7 +134,7 @@ RULES = [  # 이름, 설명, 함수, 기본값, 바꿔 볼 값 2가지
 # ------------------------------ 시험 ------------------------------
 def table(data):
     """{티커: [(날짜, 시가, 종가)]} → 시가표, 종가표(빈 날은 직전 종가), 참가 가능표."""
-    good = {t: b for t, b in data.items() if len(b) > MIN_BARS + 20}
+    good = {t: b for t, b in data.items() if len(b) >= MIN_BARS}
     close = pd.DataFrame({t: pd.Series([x[2] for x in b], index=[x[0] for x in b]) for t, b in good.items()}).sort_index()
     op = pd.DataFrame({t: pd.Series([x[1] if x[1] > 0 else np.nan for x in b], index=[x[0] for x in b]) for t, b in good.items()}).reindex(close.index)
     count = close.notna().cumsum()
@@ -150,13 +152,16 @@ def weights(fn, kw, raw, filled, ready):
     return s.where(ready, 0.0).div(n, axis=0).fillna(0.0)
 
 
-def simulate(w, op, filled, ready, cost=COST):
-    """어제 종가 기준 목표 비중으로 오늘 시가에 거래. 신호가 바뀐 종목은 바로, 전체 비중은 매달 첫 거래일에 맞춘다."""
+def simulate(w, op, filled, ready, cost=COST, after=None):
+    """어제 종가 기준 목표 비중으로 오늘 시가에 거래. 신호가 바뀐 종목은 바로, 전체 비중은 매달 첫 거래일에 맞춘다.
+    after 를 주면 그 날짜 다음 거래일부터 시작한다(가상 계좌용)."""
     W, O, C = w.to_numpy(), op.to_numpy(), filled.to_numpy()
     R = ready.to_numpy()
     names = R.sum(axis=1)
     start = int(np.argmax(names >= MIN_NAMES)) + 1
     days = w.index
+    if after:
+        start = int(np.searchsorted(np.array(days, dtype=str), after, side="right"))
     month = np.array([d[:7] for d in days])
     O, C = np.nan_to_num(O), np.nan_to_num(C)
     units, cash, eq, traded = np.zeros(W.shape[1]), 1.0, [], 0.0
@@ -180,8 +185,33 @@ def simulate(w, op, filled, ready, cost=COST):
             prev = want.copy()
         eq.append(cash + (units * C[i]).sum())
     s = pd.Series(eq, index=days[start:])
-    s.attrs["turn"] = traded / 2 / (len(eq) / 252)
+    s.attrs["turn"] = traded / 2 / (len(eq) / 252) if eq else 0.0
+    s.attrs["stock"] = 1 - cash / eq[-1] if eq else 0.0
     return s
+
+
+def goal(curve, years):
+    """매달 첫 거래일에 시작했다고 보고, years 년 안에 목표 배수에 닿은 비율과 끝난 뒤 금액 배수."""
+    v, m = curve.to_numpy(), curve.index.str[:7]
+    n = int(years * 252)
+    starts = [i for i in range(1, len(v) - n) if m[i] != m[i - 1]]
+    if len(starts) < 24:
+        return None
+    runs = [v[i:i + n + 1] / v[i] for i in starts]
+    end = np.array([r[-1] for r in runs])
+    return {"hit": float(np.mean([r.max() >= GOAL for r in runs])), "mid": float(np.median(end)), "low": float(end.min()), "loss": float((end < 1).mean())}
+
+
+def accounts(data, after):
+    """대시보드용 가상 계좌 네 개를 after 다음 거래일부터 같은 조건으로 굴린다."""
+    op, filled, raw, ready = table(data)
+    out = []
+    for name, desc, fn, kw, _ in RULES:
+        if name in TEAM:
+            w = weights(fn, kw, raw, filled, ready)
+            s = simulate(w, op, filled, ready, after=after)
+            out.append({"name": name, "desc": desc, "days": list(s.index), "v": [float(x) for x in s], "stock": float(s.attrs["stock"]), "next": float(w.iloc[-1].sum())})
+    return out
 
 
 def measure(s, a=None, b=None):
@@ -227,7 +257,8 @@ def run(data, control):
     ctrl, cnames = contest(control)
     judge(main, ctrl)
     days = list(main[0]["curve"].index)
-    rows = [{k: r[k] for k in ("name", "desc", "all", "early", "late", "turn", "alts", "checks", "verdict")} | {"control": c["all"]} for r, c in zip(main, ctrl)]
+    rows = [{k: r[k] for k in ("name", "desc", "all", "early", "late", "turn", "alts", "checks", "verdict")} | {"control": c["all"]}
+            | ({"goal": {y: [goal(r["curve"], int(y)), goal(c["curve"], int(y))] for y in ("5", "10", "15", "20")}} if r["name"] in TEAM else {}) for r, c in zip(main, ctrl)]
     return {"version": VERSION, "made": dt.date.today().isoformat(), "from": days[0], "to": days[-1], "cfrom": ctrl[0]["curve"].index[0],
             "names": names, "cnames": cnames, "rows": rows}
 
