@@ -25,7 +25,7 @@ import pandas as pd
 
 import signal_board as sb
 
-VERSION = 2
+VERSION = 4
 GOAL = 5                    # 목표 배수(1억 → 5억)
 TEAM = ("그냥 보유", "200일 평균", "100일 평균", "변동성 조절")      # 대시보드에서 나란히 돌리는 가상 계좌
 CONTROL = {"CSCO": "시스코", "IBM": "IBM", "NOK": "노키아", "ERIC": "에릭슨", "XRX": "제록스", "UMC": "UMC", "STM": "ST마이크로", "WOLF": "울프스피드", "HPQ": "HP", "T": "AT&T"}
@@ -105,6 +105,113 @@ def voltarget(c, target=0.30, n=60):
     return _monthly((target / vol).clip(upper=1.0))
 
 
+def diagonal(c, turn=0.15, near=0.03, tilt=None):
+    """빗각: 최근 두 변곡 고점을 이은 사선을 종가가 뚫고 올라간 뒤, 선 근처(near)까지 눌리면 사고 선 아래로 near 넘게 내려가면 판다.
+    고점은 그 뒤로 turn 만큼 빠진 날에야 확정한다(나중에 알게 된 고점을 미리 쓰지 않는다). 사선은 로그 가격 기준.
+    tilt 는 비교 시험용: 고점을 잇는 대신 마지막 고점에서 이 기울기(하루 로그 변화)로 선을 긋는다."""
+    v = np.log(c.to_numpy())
+    down, up = np.log(1 - turn), -np.log(1 - turn)
+    lo_near, hi_near = np.log(1 - near), np.log(1 + near)
+    out, highs = np.zeros(len(v)), []
+    rising, ext = True, 0            # 지금 오르는 구간인지, 그 구간의 최고(최저) 위치
+    line = trade = None              # (기준 위치, 기준 값, 기울기)
+    broke = False
+    at = lambda ln, i: ln[1] + ln[2] * (i - ln[0])
+    for i, x in enumerate(v):
+        if rising:
+            if x > v[ext]:
+                ext = i
+            elif x - v[ext] <= down:                       # 고점 확정
+                highs.append(ext)
+                rising, ext = False, i
+                if len(highs) >= 2:
+                    a, b = highs[-2], highs[-1]
+                    line, broke = (b, v[b], (v[b] - v[a]) / (b - a) if tilt is None else tilt), False
+        elif x < v[ext]:
+            ext = i
+        elif x - v[ext] >= up:                             # 저점 확정, 다시 상승 구간
+            rising, ext = True, i
+        if trade:
+            if x < at(trade, i) + lo_near:
+                trade, broke = None, False
+        elif line:
+            gap = x - at(line, i)
+            if gap > hi_near:
+                broke = True
+            elif broke and gap >= lo_near:
+                trade = line
+            elif gap < lo_near:
+                broke = False
+        out[i] = trade is not None
+    return pd.Series(out, index=c.index)
+
+
+def pivots(v, turn):
+    """변곡점 목록 [(확정된 날, 실제 위치, 'H' 고점 | 'L' 저점)]. turn 만큼 되돌린 날에야 확정한다. v 는 로그 가격."""
+    down, up, out, rising, ext = np.log(1 - turn), -np.log(1 - turn), [], True, 0
+    for i, x in enumerate(v):
+        if rising:
+            if x > v[ext]:
+                ext = i
+            elif x - v[ext] <= down:
+                out.append((i, ext, "H"))
+                rising, ext = False, i
+        elif x < v[ext]:
+            ext = i
+        elif x - v[ext] >= up:
+            out.append((i, ext, "L"))
+            rising, ext = True, i
+    return out
+
+
+def threept(c, kind="HHL", turn=0.15, near=0.03, look=4, tilt=None):
+    """세 점 빗각. HHL(고고저) = 두 고점을 이은 선에 저점이 닿음, LLH(저저고) = 두 저점을 이은 선에 고점이 닿음.
+    세 번째 점이 선에서 near 안에 있을 때만 완성으로 보고(가장 최근 두 점부터 look 개까지 찾음), 그 뒤
+    종가가 선보다 near 넘게 위에 있다가 선 근처로 눌리면 매수, 선보다 near 넘게 아래로 가면 매도.
+    tilt 는 비교 시험용: 완성된 빗각과 같은 날, 세 번째 점을 지나는 다른 기울기의 선을 쓴다."""
+    v = np.log(c.to_numpy())
+    lo, hi = np.log(1 - near), np.log(1 + near)
+    base, third = kind[0], kind[2]
+    ready, past, seen = {}, [], pivots(v, turn)
+    for day, pos, typ in seen:
+        if typ == third:
+            pts = past[-look:]
+            pairs = sorted(((a, b) for k, b in enumerate(pts) for a in pts[:k] if b < pos), key=lambda q: (-q[1], -q[0]))
+            for a, b in pairs:
+                slope = (v[b] - v[a]) / (b - a)
+                if lo <= v[pos] - (v[b] + slope * (pos - b)) <= hi:
+                    ready[day] = (pos, v[pos] if tilt is not None else v[b] + slope * (pos - b), slope if tilt is None else tilt)
+                    break
+        if typ == base:
+            past.append(pos)
+    out, line, trade, above = np.zeros(len(v)), None, None, False
+    at = lambda ln, i: ln[1] + ln[2] * (i - ln[0])
+    for i, x in enumerate(v):
+        if i in ready:
+            line, above = ready[i], False
+        if trade:
+            if x < at(trade, i) + lo:
+                trade, above = None, False
+        elif line:
+            gap = x - at(line, i)
+            if gap > hi:
+                above = True
+            elif gap < lo:
+                above = False
+            elif above:
+                trade = line
+        out[i] = trade is not None
+    return pd.Series(out, index=c.index)
+
+
+def hhl(c, turn=0.15, **kw):
+    return threept(c, "HHL", turn, **kw)
+
+
+def llh(c, turn=0.15, **kw):
+    return threept(c, "LLH", turn, **kw)
+
+
 def rotate(closes, ready, n=126, part=3):
     """매달 최근 n일 수익률 상위 1/part 종목만 똑같이 나눠 보유."""
     ret = closes / closes.shift(n) - 1
@@ -127,6 +234,9 @@ RULES = [  # 이름, 설명, 함수, 기본값, 바꿔 볼 값 2가지
     ("폭락 매수", "1년 최고가보다 30% 빠지면 사고 최고가를 회복하면 판다.", dip, {"drop": 0.30}, [{"drop": 0.20}, {"drop": 0.40}]),
     ("25% 손절", "최고점보다 25% 빠지면 팔고 200일 평균 위로 오면 다시 산다.", trail, {"stop": 0.25}, [{"stop": 0.15}, {"stop": 0.35}]),
     ("변동성 조절", "많이 출렁일수록 적게 보유. 매달 비중을 맞춘다.", voltarget, {"target": 0.30}, [{"target": 0.25}, {"target": 0.40}]),
+    ("빗각 고고저", "두 고점을 이은 선에 저점이 닿으면 완성. 그 뒤 선까지 눌리면 사고 선 아래로 3% 내려가면 판다.", hhl, {"turn": 0.15}, [{"turn": 0.10}, {"turn": 0.20}]),
+    ("빗각 저저고", "두 저점을 이은 선에 고점이 닿으면 완성. 선을 뚫은 뒤 선까지 눌리면 사고 선 아래로 3% 내려가면 판다.", llh, {"turn": 0.15}, [{"turn": 0.10}, {"turn": 0.20}]),
+    ("빗각 고고 돌파", "두 고점을 이은 사선을 뚫은 뒤 선까지 눌리면 사고, 선 아래로 3% 내려가면 판다.", diagonal, {"turn": 0.15}, [{"turn": 0.10}, {"turn": 0.20}]),
     ("강한 종목 갈아타기", "매달 최근 6개월 많이 오른 상위 1/3 종목만 보유.", rotate, {"n": 126}, [{"n": 63}, {"n": 252}]),
 ]
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""나만의 증권사 3.0  (가상 자금 전용 · 주문 기능 없음)
+"""나만의 증권사 4.0  (가상 자금 전용 · 주문 기능 없음)
 
   python3 hq.py     시세 받기 → 신호 계산 → 가상 계좌 네 개 운용 → site/index.html 만들기
 
-같은 폴더에 stock_lab.py, signal_board.py, research.py 가 있어야 합니다. 관심 종목은 signal_board.py 의 STOCKS 에서 바꿉니다.
+같은 폴더에 stock_lab.py, signal_board.py, research.py, kr.py 가 있어야 합니다. 관심 종목은 signal_board.py 의 STOCKS 에서 바꿉니다.
 가상 계좌는 처음 실행한 날의 다음 거래일부터 시작하고, 시작일은 data/start.json 에 적어 둡니다.
 """
 import csv
@@ -121,7 +121,7 @@ def board(market):
     return f"<ul class='ticker' aria-label='주요 시세'>{out}</ul>" if out else ""
 
 
-def build(results, data, accts, corr, after, res, market=None, sample=""):
+def build(results, data, accts, corr, after, res, market=None, sample="", node=None):
     e = html.escape
     pct = lambda v: f"{v * 100:+.1f}%"
     tone = lambda v: "up" if v > 0.00005 else "down" if v < -0.00005 else ""
@@ -145,10 +145,13 @@ def build(results, data, accts, corr, after, res, market=None, sample=""):
         ("2", "리스크관리팀", "경고와 제동", f"경고 {len(warns)}건이 있습니다." if warns else "경고가 없습니다.", [("alarm", w) for w in warns] or [(False, "경고 없음")] * 3),
         ("1", "기록실", "신호 변경 기록", f"최근 바뀐 신호: {changed[0][1]} {changed[0][3]}." if changed else "기록을 쌓기 시작했습니다.", [(bool(changed), "기록")] * 2),
     ]
+    if node:
+        t = node["market"]["top"]
+        floors.append(("B1", "노드 연구실", "국내 전 종목 거르기", f"{node['day']} 종가 {len(node['rows']):,}종목. 시장 위험 {t['score']:g}점, {t['name']}.", [(t["score"] <= 60, f"시장 천장 위험 {t['name']}"), (node["score"]["ok"], "과거 성적이 시장을 이김")]))
     tower = ""
     for n, team, job, report, wins in floors:
         w = "".join(f"<i class='{'alarm' if on == 'alarm' else 'on' if on else ''}' title='{e(tip)}'></i>" for on, tip in wins)
-        tower += f"<li><a href='#f{n}'><span class='no'>{n}F</span><span class='team'><b>{team}</b><small>{job}</small></span><span class='say'>{e(report)}</span><span class='win' aria-hidden='true'>{w}</span></a></li>"
+        tower += f"<li><a href='{'node.html' if n == 'B1' else '#f' + n}'><span class='no'>{n if n == 'B1' else n + 'F'}</span><span class='team'><b>{team}</b><small>{job}</small></span><span class='say'>{e(report)}</span><span class='win' aria-hidden='true'>{w}</span></a></li>"
 
     arow = ""
     for k, a in enumerate(accts):
@@ -171,7 +174,7 @@ def build(results, data, accts, corr, after, res, market=None, sample=""):
     verdicts = "".join(f"<li class='{'pass' if r['verdict'] != '탈락' else ''}'><b>{e(r['name'])}</b><span>{r['verdict']}</span><small>네 시험 중 {sum(r['checks'])}개 통과</small></li>" for r in sorted(rules, key=lambda r: -sum(r["checks"])))
     hist = "".join(f"<tr><td>{d}</td><th scope='row'>{e(n)}</th><td>{x} → <b>{y}</b></td></tr>" for d, n, x, y in changed)
     page = PAGE
-    for k, v in {"@@NAME@@": e(COMPANY), "@@DATE@@": newest, "@@SAMPLE@@": f"<p class='sample'>{e(sample)}</p>" if sample else "", "@@TOWER@@": tower, "@@BOARD@@": board(market or {}),
+    for k, v in {"@@B1@@": "지하 1층을 누르면 노드 연구실로 갑니다." if node else "", "@@NAME@@": e(COMPANY), "@@DATE@@": newest, "@@SAMPLE@@": f"<p class='sample'>{e(sample)}</p>" if sample else "", "@@TOWER@@": tower, "@@BOARD@@": board(market or {}),
                  "@@AROW@@": arow, "@@CHART@@": graph, "@@CARDS@@": cards, "@@GOAL@@": goal_table(res), "@@VERD@@": f"<ul class='verd'>{verdicts}</ul>" if verdicts else "",
                  "@@LINES@@": "".join(f"<li>{e(r)}</li>" for r in ([f"신호 확인: {x}" for x in signals] or ["새 매수·매도 신호가 없습니다."])),
                  "@@WARN@@": "".join(f"<li>{e(w)}</li>" for w in warns) or "<li class='calm'>지금은 경고가 없습니다.</li>",
@@ -206,7 +209,7 @@ footer{background:var(--night);color:#b9c5da;font-size:14px;padding:24px 0}foote
 @media(max-width:860px){.acc{grid-template-columns:1fr 1fr}.tower a{grid-template-columns:44px 1fr auto;gap:4px 12px;padding:12px 14px}.say{grid-column:2/-1;grid-row:2}.win{width:114px}}
 @media(max-width:480px){.ticker li{padding:10px}.ticker b{font-size:16px;grid-column:1/-1}.ticker em{grid-column:1/-1;font-size:14px}.acc,.cards,.verd{grid-template-columns:1fr 1fr;gap:8px}.acc>li,.cards>li{padding:12px;min-width:0}.acc strong{font-size:18px}.acc>li>small,.cards>li>small:not(.j){display:none}.cards .top{flex-wrap:wrap;gap:0 8px}.px{font-size:17px}th,td{padding:10px 8px}.h{flex-wrap:wrap}.h p{margin:0;width:100%;text-align:left}.in{padding:0 14px}.tower{margin:0}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
-</style></head><body><header><div class="in"><div class="meta"><span>미국 장 마감 @@DATE@@ 기준 아침 보고</span><span>가상 자금 · 실제 주문 없음</span></div>@@SAMPLE@@<h1 class="sign">@@NAME@@</h1><ul class="tower">@@TOWER@@</ul></div><div class="street"><div class="in">불 켜진 창: 3층은 보유 구간 종목, 4층은 원금 이상인 계좌, 5층은 합격한 규칙. 2층 빨간 창은 경고입니다.</div></div></header>
+</style></head><body><header><div class="in"><div class="meta"><span>미국 장 마감 @@DATE@@ 기준 아침 보고</span><span>가상 자금 · 실제 주문 없음</span></div>@@SAMPLE@@<h1 class="sign">@@NAME@@</h1><ul class="tower">@@TOWER@@</ul></div><div class="street"><div class="in">불 켜진 창: 3층은 보유 구간 종목, 4층은 원금 이상인 계좌, 5층은 합격한 규칙. 2층 빨간 창은 경고입니다. @@B1@@</div></div></header>
 <main class="in">@@BOARD@@
 <section id="f6"><div class="h"><span>6F</span><h2>대표실</h2><p>최종 결정은 대표가 합니다</p></div><ul class="todo">@@LINES@@</ul></section>
 <section id="f5"><div class="h"><span>5F</span><h2>전략연구소</h2><p>합격해야 실제 투자 후보가 됩니다</p></div>@@VERD@@<p><a href="research.html">시험 성적표 전체 보기</a></p><h3>과거라면 1억이 5억이 됐을까</h3><p>매달 첫 거래일마다 1억으로 시작했다고 치고, 기간 안에 한 번이라도 5억에 닿은 비율입니다. 내 종목은 성공한 뒤에 골랐으니 <b>부진했던 종목 쪽을 먼저 보세요.</b></p>@@GOAL@@</section>
@@ -258,8 +261,17 @@ def main():
         market = sb.fetch(MARKET)
     except Exception:
         market = {}
-    build(results, data, accts, sb.correlation(data), after, res, market)
-    print("4) 완료: " + ", ".join(f"{a['name']} {won((a['v'][-1] if a['v'] else 1) * PAPER)}" for a in accts))
+    print("4) 노드 연구실 (국내 전 종목)")
+    node = None
+    try:
+        import kr
+        node = kr.make(kr.get_cache())
+        kr.write(node)
+    except Exception as err:                      # 국내 시세를 못 받아도 사옥 화면은 나와야 한다
+        node = None
+        print(f"   이번에는 건너뜀: {type(err).__name__}: {str(err)[:200]}")
+    build(results, data, accts, sb.correlation(data), after, res, market, node=node)
+    print("5) 완료: " + ", ".join(f"{a['name']} {won((a['v'][-1] if a['v'] else 1) * PAPER)}" for a in accts))
 
 
 if __name__ == "__main__":
