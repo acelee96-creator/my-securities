@@ -3,7 +3,7 @@
 
   python3 hq.py     시세 받기 → 신호 계산 → 가상 계좌 네 개 운용 → site/index.html 만들기
 
-같은 폴더에 stock_lab.py, signal_board.py, research.py, kr.py 가 있어야 합니다. 관심 종목은 signal_board.py 의 STOCKS 에서 바꿉니다.
+같은 폴더에 stock_lab.py, signal_board.py, research.py, kr.py, kr_test.py 가 있어야 합니다. 관심 종목은 signal_board.py 의 STOCKS 에서 바꿉니다.
 가상 계좌는 처음 실행한 날의 다음 거래일부터 시작하고, 시작일은 data/start.json 에 적어 둡니다.
 """
 import csv
@@ -265,8 +265,15 @@ def main():
     node = None
     try:
         import kr
-        node = kr.make(kr.get_cache())
+        root = kr.get_cache()
+        node = kr.make(root)
         kr.write(node)
+        try:
+            import kr_test
+            node["test"] = kr_test.main(root)
+            kr.write(node)
+        except Exception as err:                  # 시험이 안 되면 다음 실행 때 다시 해 본다
+            print(f"   지난 시험 건너뜀: {type(err).__name__}: {str(err)[:200]}")
     except Exception as err:                      # 국내 시세를 못 받아도 사옥 화면은 나와야 한다
         node = None
         print(f"   이번에는 건너뜀: {type(err).__name__}: {str(err)[:200]}")
