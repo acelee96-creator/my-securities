@@ -42,7 +42,10 @@ def download(codes):
 
 def shape(raw, days):
     """야후 자료를 kr.py 가 쓰는 모양으로 바꾼다. 하루 ±32%를 넘는 변화는 반영 안 된 분할로 보고 이어 붙인다."""
-    raw = {k: v.reindex(days) for k, v in raw.items()}
+    # 종목마다 따로 흩어진 표를 한 덩어리로 다시 만든다(안 그러면 계산이 수십 배 느려진다)
+    col = list(raw["Close"].columns)
+    solid = lambda d: pd.DataFrame(d.to_numpy(dtype="float64", copy=True), index=d.index, columns=d.columns)
+    raw = {k: solid(v.reindex(index=days, columns=col)) for k, v in raw.items()}
     c = raw["Close"].where(raw["Close"] > 0).ffill(limit=20)
     prev = c.shift(1)
     r = c / prev
@@ -55,7 +58,7 @@ def shape(raw, days):
     A = {"C": c * cum, "V": v / cum, "A": c * v}
     for k, n in (("Open", "O"), ("High", "H"), ("Low", "L")):
         A[n] = P[k].fillna(c) * cum
-    return P, A
+    return {k: solid(v) for k, v in P.items()}, {k: solid(v) for k, v in A.items()}
 
 
 def picks_of(day, days, P, A, info, text, ks, kq):
@@ -100,6 +103,8 @@ def simulate(days, P, A, info, text, ks, kq, first=FIRST, year=THIS_YEAR, clock=
             if time.time() - t0 > clock:
                 raise TimeoutError("계산이 너무 오래 걸림")
             if d not in memo:
+                if len(memo) % 250 == 249:
+                    print(f"   {len(memo) + 1}일째 계산 중 ({time.time() - t0:.0f}초)", flush=True)
                 memo[d] = picks_of(d, days, P, A, info, text, ks, kq)
             score, p = memo[d]
             return [] if gate and score > 60 else json.loads(json.dumps(p))
@@ -146,7 +151,7 @@ def main(root):
     old = saved()
     if old:
         return old
-    print("   지난 몇 년 시험 (처음 한 번만, 10~20분)")
+    print("   지난 몇 년 시험 (처음 한 번만, 5~10분)", flush=True)
     _, _, info, _, _, _ = kr.load(root)
     info = info[info.Market.isin(["KOSPI", "KOSDAQ", "KOSDAQ GLOBAL"])]
     text = kr.describe(root, info)
